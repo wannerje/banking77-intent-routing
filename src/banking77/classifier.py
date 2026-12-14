@@ -1,0 +1,163 @@
+"""Classifiers trained on cached embeddings: an MLP (PyTorch) and a logistic regression (scikit-learn)."""
+
+import copy
+
+import numpy as np
+import torch
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import confusion_matrix, f1_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
+from tqdm import tqdm
+
+
+def stratified_split(x, y, val_fraction, seed):
+    """Split embeddings into train/validation, keeping class proportions."""
+    train_idx, val_idx = train_test_split(
+        np.arange(len(y)),
+        test_size=val_fraction,
+        stratify=y.cpu().numpy(),
+        random_state=seed,
+    )
+    train_idx = torch.as_tensor(train_idx, device=y.device)
+    val_idx = torch.as_tensor(val_idx, device=y.device)
+    return x[train_idx], y[train_idx], x[val_idx], y[val_idx]
+
+
+# ---------- MLP ----------
+
+def build_classifier(input_size, num_classes, hidden_size=1024, dropout=0.5):
+    return nn.Sequential(
+        nn.Linear(input_size, hidden_size),
+        nn.ReLU(),
+        nn.Dropout(dropout),
+        nn.Linear(hidden_size, num_classes),
+    )
+
+
+def accuracy_score(logits, labels):
+    return (logits.argmax(dim=1) == labels).float().mean().item()
+
+
+def evaluate(classifier, loss_fn, x, y):
+    classifier.eval()
+    with torch.inference_mode():
+        logits = classifier(x)
+        loss = loss_fn(logits, y).item()
+        acc = accuracy_score(logits, y)
+    return loss, acc
+
+
+def fit(classifier, train_x, train_y, val_x, val_y, epochs, lr, batch_size, weight_decay=0.0, verbose=True):
+    """Train, selecting the best epoch on validation (never on test).
+
+    Loads the best epoch's weights into `classifier` and returns
+    (best_epoch, best_val_acc, history), where history has one dict per epoch.
+    """
+    loader = DataLoader(TensorDataset(train_x, train_y), batch_size=batch_size, shuffle=True)
+    # AdamW with weight_decay=0 is exactly Adam
+    optimizer = torch.optim.AdamW(classifier.parameters(), lr=lr, weight_decay=weight_decay)
+    loss_fn = nn.CrossEntropyLoss()
+
+    best_val_acc, best_epoch, best_state = -1.0, None, None
+    history = []
+    for epoch in range(epochs):
+        classifier.train()
+        losses, accuracies = [], []
+        for x, y in tqdm(loader, desc=f"Epoch {epoch + 1}", leave=False, disable=not verbose):
+            logits = classifier(x)
+            loss = loss_fn(logits, y)
+
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+            losses.append(loss.item())
+            accuracies.append(accuracy_score(logits, y))
+
+        val_loss, val_acc = evaluate(classifier, loss_fn, val_x, val_y)
+        history.append({
+            "epoch": epoch + 1,
+            "train_loss": float(np.mean(losses)),
+            "train_acc": float(np.mean(accuracies)),
+            "val_loss": val_loss,
+            "val_acc": val_acc,
+        })
+        improved = val_acc > best_val_acc
+        if improved:
+            best_val_acc, best_epoch = val_acc, epoch + 1
+            best_state = copy.deepcopy(classifier.state_dict())
+        if verbose:
+            print(
+                f"Epoch {epoch + 1:2d} | "
+                f"train loss: {np.mean(losses):.4f} acc: {np.mean(accuracies):.4f} | "
+                f"val loss: {val_loss:.4f} acc: {val_acc:.4f}"
+                + (" *" if improved else "")
+            )
+
+    classifier.load_state_dict(best_state)
+    return best_epoch, best_val_acc, history
+
+
+def predict(classifier, x):
+    """Predicted class index for each row of x, as a numpy array."""
+    classifier.eval()
+    with torch.inference_mode():
+        return classifier(x).argmax(dim=1).cpu().numpy()
+
+
+# ---------- logistic regression ----------
+
+def make_logreg(C, seed=1234):
+    return make_pipeline(
+        StandardScaler(),  # BERT features have very different scales: needed to converge
+        LogisticRegression(C=C, max_iter=2000, random_state=seed),
+    )
+
+
+def fit_logreg(train_x, train_y, val_x, val_y, Cs=(0.01, 0.1, 1.0, 10.0), seed=1234):
+    """Logistic regression on standardized embeddings, picking C on validation (never on test).
+
+    Inputs are numpy arrays. Returns (best_model, best_C, best_val_acc, history),
+    where history has one dict per C tried.
+    """
+    best_model, best_C, best_val_acc = None, None, -1.0
+    history = []
+    for C in Cs:
+        model = make_logreg(C, seed)
+        model.fit(train_x, train_y)
+        train_acc = float(model.score(train_x, train_y))
+        val_acc = float(model.score(val_x, val_y))
+        history.append({"C": C, "train_acc": train_acc, "val_acc": val_acc})
+        improved = val_acc > best_val_acc
+        if improved:
+            best_model, best_C, best_val_acc = model, C, val_acc
+        print(f"C {C:<6g} | train acc: {train_acc:.4f} | val acc: {val_acc:.4f}" + (" *" if improved else ""))
+    return best_model, best_C, best_val_acc, history
+
+
+# ---------- evaluation ----------
+
+def error_analysis(y_true, y_pred, label_names, top_k=10):
+    """Macro-F1, F1 per class and the most frequent (true -> predicted) mistakes."""
+    labels = np.arange(len(label_names))
+    per_class = f1_score(y_true, y_pred, labels=labels, average=None, zero_division=0)
+
+    # confusion matrix without the diagonal: only the mistakes
+    cm = confusion_matrix(y_true, y_pred, labels=labels)
+    np.fill_diagonal(cm, 0)
+    true_idx, pred_idx = np.unravel_index(np.argsort(cm, axis=None)[::-1][:top_k], cm.shape)
+    confusions = [
+        {"true": label_names[t], "predicted": label_names[p], "count": int(cm[t, p])}
+        for t, p in zip(true_idx, pred_idx)
+        if cm[t, p] > 0
+    ]
+
+    return {
+        "macro_f1": float(per_class.mean()),
+        "f1_per_class": {name: float(f) for name, f in zip(label_names, per_class)},
+        "top_confusions": confusions,
+    }
