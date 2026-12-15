@@ -38,6 +38,36 @@ def build_classifier(input_size, num_classes, hidden_size=1024, dropout=0.5):
     )
 
 
+def head_num_parameters(approach, input_size, num_classes, hidden_size=None):
+    """Trainable parameters of the classifier on top of the embeddings.
+
+    mlp: two linear layers. logreg: one weight per (feature, class) plus one bias per class
+    (the StandardScaler's mean and scale are statistics, not trained parameters).
+    """
+    if approach == "mlp":
+        return input_size * hidden_size + hidden_size + hidden_size * num_classes + num_classes
+    return input_size * num_classes + num_classes
+
+
+def parameter_summary(encoder_params, head_params):
+    """Total and trainable parameters, in millions and as a share of the total (the encoder is frozen)."""
+    total = encoder_params + head_params
+    return {
+        "total_params": total,
+        "trainable_params": head_params,
+        "total_params_m": round(total / 1e6, 2),
+        "trainable_params_m": round(head_params / 1e6, 3),
+        "trainable_pct": round(100 * head_params / total, 3),
+    }
+
+
+def format_parameters(summary):
+    return (
+        f"Total parameters: {summary['total_params_m']:.1f}M | "
+        f"Trainable: {summary['trainable_params_m']:.2f}M ({summary['trainable_pct']:.2f}%)"
+    )
+
+
 def accuracy_score(logits, labels):
     return (logits.argmax(dim=1) == labels).float().mean().item()
 
@@ -56,6 +86,8 @@ def fit(classifier, train_x, train_y, val_x, val_y, epochs, lr, batch_size, weig
 
     Loads the best epoch's weights into `classifier` and returns
     (best_epoch, best_val_acc, history), where history has one dict per epoch.
+    Without validation (val_x is None) it trains for exactly `epochs` and keeps the last
+    weights: returns (epochs, None, history).
     """
     loader = DataLoader(TensorDataset(train_x, train_y), batch_size=batch_size, shuffle=True)
     # AdamW with weight_decay=0 is exactly Adam
@@ -78,14 +110,15 @@ def fit(classifier, train_x, train_y, val_x, val_y, epochs, lr, batch_size, weig
             losses.append(loss.item())
             accuracies.append(accuracy_score(logits, y))
 
+        record = {"epoch": epoch + 1, "train_loss": float(np.mean(losses)), "train_acc": float(np.mean(accuracies))}
+        if val_x is None:
+            history.append(record)
+            if verbose:
+                print(f"Epoch {epoch + 1:2d} | train loss: {np.mean(losses):.4f} acc: {np.mean(accuracies):.4f}")
+            continue
+
         val_loss, val_acc = evaluate(classifier, loss_fn, val_x, val_y)
-        history.append({
-            "epoch": epoch + 1,
-            "train_loss": float(np.mean(losses)),
-            "train_acc": float(np.mean(accuracies)),
-            "val_loss": val_loss,
-            "val_acc": val_acc,
-        })
+        history.append({**record, "val_loss": val_loss, "val_acc": val_acc})
         improved = val_acc > best_val_acc
         if improved:
             best_val_acc, best_epoch = val_acc, epoch + 1
@@ -98,6 +131,8 @@ def fit(classifier, train_x, train_y, val_x, val_y, epochs, lr, batch_size, weig
                 + (" *" if improved else "")
             )
 
+    if val_x is None:
+        return epochs, None, history
     classifier.load_state_dict(best_state)
     return best_epoch, best_val_acc, history
 

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import torch
 from datasets import load_dataset
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoConfig, AutoModel, AutoTokenizer
 from tqdm import tqdm
 
 POOLING = "meanpool"  # part of the cache key
@@ -38,6 +38,15 @@ def load_model(checkpoint, device):
     model.requires_grad_(False)  # freeze the weights
     model.eval()                 # evaluation mode, no dropout
     return tokenizer, model
+
+
+@functools.cache
+def encoder_num_parameters(checkpoint):
+    """Parameters of the encoder, counted without loading its weights (built on the meta device)."""
+    config = AutoConfig.from_pretrained(checkpoint)
+    with torch.device("meta"):
+        model = AutoModel.from_config(config)
+    return sum(p.numel() for p in model.parameters())
 
 
 def compute_embeddings(split, checkpoint, device, batch_size=16):
