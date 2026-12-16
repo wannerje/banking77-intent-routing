@@ -1,4 +1,9 @@
-"""Sentence embeddings from a frozen transformer, cached on disk."""
+"""Embeddings from a frozen transformer, cached on disk.
+
+Two kinds, each with its own cache file:
+    meanpool  one vector per message (masked mean of the token vectors)
+    tokens    the token vectors themselves, for learnable pooling (see pooling.py)
+"""
 
 import functools
 import re
@@ -9,7 +14,7 @@ from datasets import load_dataset
 from transformers import AutoConfig, AutoModel, AutoTokenizer
 from tqdm import tqdm
 
-POOLING = "meanpool"  # part of the cache key
+MEANPOOL, TOKENS = "meanpool", "tokens"  # kinds of embeddings, part of the cache key
 
 
 def slug(text):
@@ -17,7 +22,7 @@ def slug(text):
     return re.sub(r"[^A-Za-z0-9.\-]+", "_", text)
 
 
-def cache_path(cache_dir, dataset_name, checkpoint, split_name, n_examples, shuffle_seed):
+def cache_path(cache_dir, dataset_name, checkpoint, split_name, n_examples, shuffle_seed, kind=MEANPOOL):
     """e.g. embeddings_cache/banking77__google-bert_bert-large-cased__train__n1000__seed1234__meanpool.pt"""
     parts = [
         slug(dataset_name.split("/")[-1]),
@@ -25,7 +30,7 @@ def cache_path(cache_dir, dataset_name, checkpoint, split_name, n_examples, shuf
         split_name,
         f"n{n_examples}",
         f"seed{shuffle_seed}" if shuffle_seed is not None else "noshuffle",
-        POOLING,
+        kind,
     ]
     return Path(cache_dir) / ("__".join(parts) + ".pt")
 
@@ -49,10 +54,15 @@ def encoder_num_parameters(checkpoint):
     return sum(p.numel() for p in model.parameters())
 
 
-def compute_embeddings(split, checkpoint, device, batch_size=16):
-    """Embed all texts of a split with masked mean pooling -> [N, hidden]."""
+def compute_embeddings(split, checkpoint, device, batch_size=16, kind=MEANPOOL):
+    """Embed all texts of a split.
+
+    meanpool: masked mean pooling -> {"x": [N, hidden]}
+    tokens:   the token vectors of every message, padding removed, concatenated in float16
+              (half the disk and memory) -> {"tokens": [total_tokens, hidden], "lengths": [N]}
+    """
     tokenizer, model = load_model(checkpoint, device)
-    vectors = []
+    vectors, lengths = [], []
     with torch.inference_mode():
         for start in tqdm(range(0, len(split), batch_size), desc="Embedding"):
             batch = split[start:start + batch_size]
@@ -66,15 +76,28 @@ def compute_embeddings(split, checkpoint, device, batch_size=16):
             # one vector per token: [batch, seq_len, hidden]
             token_vectors = model(**inputs).last_hidden_state
 
+            if kind == TOKENS:
+                # keep only the real tokens of each message (padding is on the right)
+                for vecs, n in zip(token_vectors, inputs["attention_mask"].sum(dim=1).tolist()):
+                    vectors.append(vecs[:n].half().cpu())
+                    lengths.append(n)
+                continue
+
             # masked mean pooling: one vector per message, ignoring padding
             mask = inputs["attention_mask"].unsqueeze(-1).float()
             message_vectors = (token_vectors * mask).sum(dim=1) / mask.sum(dim=1)
             vectors.append(message_vectors.cpu())
-    return torch.cat(vectors, dim=0)
+    if kind == TOKENS:
+        return {"tokens": torch.cat(vectors, dim=0), "lengths": torch.tensor(lengths)}
+    return {"x": torch.cat(vectors, dim=0)}
 
 
-def load_or_compute(split, path, checkpoint, device, batch_size=16):
-    """Return (x, y) for a split, reading the cache file or creating it."""
+def load_or_compute(split, path, checkpoint, device, batch_size=16, kind=MEANPOOL):
+    """Return (x, y) for a split, reading the cache file or creating it.
+
+    meanpool: x is a [N, hidden] tensor.
+    tokens:   x is a list of N tensors [length_i, hidden] (float16), one per message.
+    """
     path = Path(path)
     if path.exists():
         print(f"Loading cached embeddings: {path}")
@@ -82,14 +105,16 @@ def load_or_compute(split, path, checkpoint, device, batch_size=16):
     else:
         print(f"No cache found, computing: {path}")
         data = {
-            "x": compute_embeddings(split, checkpoint, device, batch_size),
+            **compute_embeddings(split, checkpoint, device, batch_size, kind),
             "y": torch.tensor(split["label"]),
             "checkpoint": checkpoint,
-            "pooling": POOLING,
+            "pooling": kind,
         }
         path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(data, path)
         print(f"Saved embeddings to {path}")
+    if kind == TOKENS:
+        return list(torch.split(data["tokens"], data["lengths"].tolist())), data["y"]
     return data["x"], data["y"]
 
 
@@ -103,10 +128,11 @@ def get_device():
 
 
 def embed_dataset(dataset_name, checkpoint, device, num_train=None, seed=1234,
-                  cache_dir="embeddings_cache", batch_size=16):
+                  cache_dir="embeddings_cache", batch_size=16, kind=MEANPOOL):
     """Load a dataset and its (cached) embeddings.
 
     Returns train_x, train_y, test_x, test_y (on `device`) and the label names.
+    x is a [N, hidden] tensor (meanpool) or a list of N [length_i, hidden] tensors (tokens).
     Train is shuffled with `seed` and optionally cut to `num_train` examples.
     """
     dataset = load_dataset(dataset_name)
@@ -119,8 +145,15 @@ def embed_dataset(dataset_name, checkpoint, device, num_train=None, seed=1234,
     print(f"Distinct classes in train subset: {len(set(train['label']))}/{len(label_names)}")
 
     # the model is loaded only if a split is missing from the cache
-    train_path = cache_path(cache_dir, dataset_name, checkpoint, "train", len(train), seed)
-    test_path = cache_path(cache_dir, dataset_name, checkpoint, "test", len(test), None)
-    train_x, train_y = load_or_compute(train, train_path, checkpoint, device, batch_size)
-    test_x, test_y = load_or_compute(test, test_path, checkpoint, device, batch_size)
-    return train_x.to(device), train_y.to(device), test_x.to(device), test_y.to(device), label_names
+    train_path = cache_path(cache_dir, dataset_name, checkpoint, "train", len(train), seed, kind)
+    test_path = cache_path(cache_dir, dataset_name, checkpoint, "test", len(test), None, kind)
+    train_x, train_y = load_or_compute(train, train_path, checkpoint, device, batch_size, kind)
+    test_x, test_y = load_or_compute(test, test_path, checkpoint, device, batch_size, kind)
+    return to_device(train_x, device), train_y.to(device), to_device(test_x, device), test_y.to(device), label_names
+
+
+def to_device(x, device):
+    """Move a tensor, or a list of tensors (in one transfer, not one per tensor), to `device`."""
+    if isinstance(x, list):
+        return list(torch.split(torch.cat(x).to(device), [len(t) for t in x]))
+    return x.to(device)

@@ -1,4 +1,8 @@
-"""Classifiers trained on cached embeddings: an MLP (PyTorch) and a logistic regression (scikit-learn)."""
+"""Classifiers trained on cached embeddings: an MLP (PyTorch) and a logistic regression (scikit-learn).
+
+The PyTorch training loop works on DataLoaders, so the same code trains an MLP on message
+vectors and an attention-pooling model (pooling.py) on variable-length token vectors.
+"""
 
 import copy
 
@@ -13,18 +17,39 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 from tqdm import tqdm
 
+from banking77.pooling import TokenDataset, pad_batch
+
+
+def take(data, idx):
+    """Rows `idx` (numpy indices) of a [N, ...] tensor, or items of a list of N tensors."""
+    if isinstance(data, list):
+        return [data[i] for i in idx]
+    return data[torch.as_tensor(idx, device=data.device)]
+
 
 def stratified_split(x, y, val_fraction, seed):
-    """Split embeddings into train/validation, keeping class proportions."""
+    """Split embeddings into train/validation, keeping class proportions.
+
+    x is a [N, hidden] tensor or a list of N tensors (token vectors).
+    """
     train_idx, val_idx = train_test_split(
         np.arange(len(y)),
         test_size=val_fraction,
         stratify=y.cpu().numpy(),
         random_state=seed,
     )
-    train_idx = torch.as_tensor(train_idx, device=y.device)
-    val_idx = torch.as_tensor(val_idx, device=y.device)
-    return x[train_idx], y[train_idx], x[val_idx], y[val_idx]
+    return take(x, train_idx), take(y, train_idx), take(x, val_idx), take(y, val_idx)
+
+
+def make_loader(x, y, batch_size, shuffle=False):
+    """Batches of (inputs, labels).
+
+    x a [N, hidden] tensor: inputs is a [batch, hidden] tensor.
+    x a list of [length_i, hidden] tensors: inputs is (tokens, mask), padded per batch.
+    """
+    if isinstance(x, list):
+        return DataLoader(TokenDataset(x, y), batch_size=batch_size, shuffle=shuffle, collate_fn=pad_batch)
+    return DataLoader(TensorDataset(x, y), batch_size=batch_size, shuffle=shuffle)
 
 
 # ---------- MLP ----------
@@ -72,24 +97,32 @@ def accuracy_score(logits, labels):
     return (logits.argmax(dim=1) == labels).float().mean().item()
 
 
-def evaluate(classifier, loss_fn, x, y):
+def predict_logits(classifier, loader):
+    """Logits and labels over a whole loader, in its order."""
     classifier.eval()
+    all_logits, all_labels = [], []
     with torch.inference_mode():
-        logits = classifier(x)
-        loss = loss_fn(logits, y).item()
-        acc = accuracy_score(logits, y)
-    return loss, acc
+        for x, y in loader:
+            all_logits.append(classifier(x))
+            all_labels.append(y)
+    return torch.cat(all_logits), torch.cat(all_labels)
 
 
-def fit(classifier, train_x, train_y, val_x, val_y, epochs, lr, batch_size, weight_decay=0.0, verbose=True):
-    """Train, selecting the best epoch on validation (never on test).
+def evaluate(classifier, loss_fn, loader):
+    logits, y = predict_logits(classifier, loader)
+    return loss_fn(logits, y).item(), accuracy_score(logits, y)
 
+
+def fit(classifier, loader, val_loader, epochs, lr, weight_decay=0.0, verbose=True):
+    """Train with cross-entropy, selecting the best epoch on validation (never on test).
+
+    `loader` (shuffled) and `val_loader` come from make_loader. All trainable parameters of
+    `classifier` are optimized together (for a PooledClassifier: pooling and head).
     Loads the best epoch's weights into `classifier` and returns
     (best_epoch, best_val_acc, history), where history has one dict per epoch.
-    Without validation (val_x is None) it trains for exactly `epochs` and keeps the last
+    Without validation (val_loader is None) it trains for exactly `epochs` and keeps the last
     weights: returns (epochs, None, history).
     """
-    loader = DataLoader(TensorDataset(train_x, train_y), batch_size=batch_size, shuffle=True)
     # AdamW with weight_decay=0 is exactly Adam
     optimizer = torch.optim.AdamW(classifier.parameters(), lr=lr, weight_decay=weight_decay)
     loss_fn = nn.CrossEntropyLoss()
@@ -111,13 +144,13 @@ def fit(classifier, train_x, train_y, val_x, val_y, epochs, lr, batch_size, weig
             accuracies.append(accuracy_score(logits, y))
 
         record = {"epoch": epoch + 1, "train_loss": float(np.mean(losses)), "train_acc": float(np.mean(accuracies))}
-        if val_x is None:
+        if val_loader is None:
             history.append(record)
             if verbose:
                 print(f"Epoch {epoch + 1:2d} | train loss: {np.mean(losses):.4f} acc: {np.mean(accuracies):.4f}")
             continue
 
-        val_loss, val_acc = evaluate(classifier, loss_fn, val_x, val_y)
+        val_loss, val_acc = evaluate(classifier, loss_fn, val_loader)
         history.append({**record, "val_loss": val_loss, "val_acc": val_acc})
         improved = val_acc > best_val_acc
         if improved:
@@ -131,17 +164,16 @@ def fit(classifier, train_x, train_y, val_x, val_y, epochs, lr, batch_size, weig
                 + (" *" if improved else "")
             )
 
-    if val_x is None:
+    if val_loader is None:
         return epochs, None, history
     classifier.load_state_dict(best_state)
     return best_epoch, best_val_acc, history
 
 
-def predict(classifier, x):
-    """Predicted class index for each row of x, as a numpy array."""
-    classifier.eval()
-    with torch.inference_mode():
-        return classifier(x).argmax(dim=1).cpu().numpy()
+def predict(classifier, loader):
+    """Predicted class index for each example of an (unshuffled) loader, as a numpy array."""
+    logits, _ = predict_logits(classifier, loader)
+    return logits.argmax(dim=1).cpu().numpy()
 
 
 # ---------- logistic regression ----------
