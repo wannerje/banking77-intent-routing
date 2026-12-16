@@ -7,6 +7,7 @@ Classify customer-support messages into the 77 intents of [Banking77](https://hu
 This frozen-encoder setup is the **baseline**. The next step is to fine-tune the encoder itself and compare against it.
 
 - [x] Baseline: frozen encoder + logistic regression / MLP (results below)
+- [x] Vector attention pooling on the frozen encoder (results below)
 - [ ] Fine-tuning techniques (in progress)
 
 ## Setup
@@ -22,6 +23,7 @@ uv sync
 ```bash
 uv run train.py                       # MLP
 uv run train.py --approach logreg     # logistic regression
+uv run train.py --pooling vector      # MLP on learnable vector attention pooling
 uv run train.py --help                # all options
 ```
 
@@ -29,13 +31,17 @@ The first run computes the embeddings and caches them in `embeddings_cache/`; la
 
 ## Results
 
-Test set (3,080 messages), trained on all of train (10,003):
+Test set (3,080 messages), trained on all of train (10,003), with the defaults in `train.py`. Single runs (seed 1234); differences under about 1 point are noise.
 
-| Classifier | Test accuracy | Test macro-F1 |
-|---|---|---|
-| Logistic regression | 89.3% | 89.3% |
-| MLP, 1 hidden layer | 89.7% | 89.7% |
+| Pooling | Classifier | Trainable params | Test accuracy | Test macro-F1 |
+|---|---|---|---|---|
+| Mean | LogReg | 0.08M | 89.3% | 89.3% |
+| Mean | MLP | 1.13M | 89.7% | 89.7% |
+| Vector attention | MLP | 1.61M | **92.5%** | **92.5%** |
 
-Both classifiers use the defaults in `train.py`, which reproduce these numbers. Their settings (regularization for logistic regression; learning rate, hidden size, dropout, weight decay and number of epochs for the MLP) were chosen with 5-fold cross-validation on the training set only. The MLP then trains for a fixed number of epochs on all of train, with no data held out.
+## References
 
-The two are tied within noise (about ±1 point on this test set). Most errors are between near-identical intents.
+- Casanueva et al., 2020. *Efficient Intent Detection with Dual Sentence Encoders.* [arXiv:2003.04807](https://arxiv.org/abs/2003.04807) (the Banking77 dataset)
+- Devlin et al., 2019. *BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding.* [arXiv:1810.04805](https://arxiv.org/abs/1810.04805)
+- Lin et al., 2017. *A Structured Self-attentive Sentence Embedding.* [arXiv:1703.03130](https://arxiv.org/abs/1703.03130) (attention pooling with a Tanh scoring MLP)
+- Shen et al., 2018. *DiSAN: Directional Self-Attention Network for RNN/CNN-Free Language Understanding.* [arXiv:1709.04696](https://arxiv.org/abs/1709.04696) (multi-dimensional attention: one weight per feature)
