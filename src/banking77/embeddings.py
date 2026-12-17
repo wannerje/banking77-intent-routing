@@ -6,6 +6,7 @@ Two kinds, each with its own cache file:
 """
 
 import functools
+import json
 import re
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from datasets import load_dataset
 from transformers import AutoConfig, AutoModel, AutoTokenizer
 from tqdm import tqdm
 
+from banking77.benchmark import PeakMemory, Timer, environment_info
 from banking77.pooling import mean_pool
 
 MEANPOOL, TOKENS = "meanpool", "tokens"  # kinds of embeddings, part of the cache key
@@ -104,18 +106,40 @@ def load_or_compute(split, path, checkpoint, device, batch_size=16, kind=MEANPOO
         data = torch.load(path)
     else:
         print(f"No cache found, computing: {path}")
+        load_model(checkpoint, device)  # loaded before the timer: loading is not extraction
+        with Timer(device) as timer, PeakMemory(device) as memory:
+            embeddings = compute_embeddings(split, checkpoint, device, batch_size, kind)
         data = {
-            **compute_embeddings(split, checkpoint, device, batch_size, kind),
+            **embeddings,
             "y": torch.tensor(split["label"]),
             "checkpoint": checkpoint,
             "pooling": kind,
         }
         path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(data, path)
-        print(f"Saved embeddings to {path}")
+        # how long the extraction took, next to the cache: part of the training cost of a frozen encoder
+        extraction_path(path).write_text(json.dumps({
+            "seconds": round(timer.seconds, 2),
+            "n_examples": len(split),
+            "batch_size": batch_size,
+            "peak_memory": memory.result,
+            "environment": environment_info(device),
+        }, indent=2) + "\n")
+        print(f"Saved embeddings to {path} ({timer.seconds:.1f}s)")
     if kind == TOKENS:
         return list(torch.split(data["tokens"], data["lengths"].tolist())), data["y"]
     return data["x"], data["y"]
+
+
+def extraction_path(path):
+    """embeddings_cache/x.pt -> embeddings_cache/x.extraction.json (time and memory of computing x.pt)."""
+    return Path(path).with_suffix(".extraction.json")
+
+
+def read_extraction(path):
+    """What computing the cache file `path` cost (dict), or None for caches made before it was recorded."""
+    info = extraction_path(path)
+    return json.loads(info.read_text()) if info.exists() else None
 
 
 def get_device():

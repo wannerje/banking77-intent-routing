@@ -5,6 +5,7 @@
     uv run train.py --pooling vector   # learnable vector attention pooling instead of mean pooling (MLP only)
     uv run train.py --checkpoint sentence-transformers/all-mpnet-base-v2
     uv run train.py --val-fraction 0.1 --epochs 60   # hold out 10% and pick the best epoch on it
+    uv run train.py --benchmark --gpu-hourly-rate 0.4  # also measure inference latency and throughput
 
 The defaults are the settings used for the results in the README.
 """
@@ -12,19 +13,26 @@ The defaults are the settings used for the results in the README.
 import argparse
 import json
 import random
+import time
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import torch
+from datasets import load_dataset
 from torch import nn
 
+from banking77.benchmark import (
+    PeakMemory, Timer, benchmark_inference, environment_info, free_memory, model_size, training_summary,
+)
 from banking77.classifier import (
     build_classifier, error_analysis, evaluate, fit, fit_logreg, format_parameters, head_num_parameters,
     make_loader, make_logreg, parameter_summary, predict, stratified_split,
 )
-from banking77.embeddings import MEANPOOL, TOKENS, embed_dataset, encoder_num_parameters, get_device
-from banking77.pooling import AttentionPooling, PooledClassifier, attention_num_parameters
+from banking77.embeddings import (
+    MEANPOOL, TOKENS, cache_path, embed_dataset, encoder_num_parameters, get_device, load_model, read_extraction,
+)
+from banking77.pooling import AttentionPooling, PooledClassifier, attention_num_parameters, mean_pool
 
 # config: what you change often is on the command line, the rest is here
 TRAIN_BATCH_SIZE = 32
@@ -51,6 +59,10 @@ parser.add_argument("--val-fraction", type=float, default=0.0,
                     help="share of train held out (stratified) to choose the best epoch; "
                          "0 (default) = train on all of it, the MLP for exactly --epochs")
 parser.add_argument("--seed", type=int, default=1234)
+parser.add_argument("--benchmark", action="store_true",
+                    help="after the test evaluation, measure inference from raw text (encoder included): "
+                         "latency at batch size 1, throughput at batch size 32, peak memory")
+parser.add_argument("--gpu-hourly-rate", type=float, help="USD per hour of the machine, to estimate the training cost")
 mlp_args = parser.add_argument_group("mlp (defaults depend on --pooling: see MLP_DEFAULTS)")
 mlp_args.add_argument("--epochs", type=int, help="number of epochs (fixed, chosen with cross-validation on train); "
                       "with --val-fraction > 0, the max and the best one is chosen on validation")
@@ -62,6 +74,7 @@ mlp_args.add_argument("--attention-size", type=int, help="hidden size of the att
 logreg_args = parser.add_argument_group("logreg")
 logreg_args.add_argument("--C", type=float, default=0.0316, help="inverse regularization strength")
 args = parser.parse_args()
+run_start = time.perf_counter()
 for name, value in MLP_DEFAULTS[args.pooling].items():
     if getattr(args, name) is None:
         setattr(args, name, value)
@@ -112,12 +125,14 @@ if args.approach == "mlp":
         classifier = PooledClassifier(pooling, classifier)
     classifier = classifier.to(device)
     assert sum(p.numel() for p in classifier.parameters()) == trainable
-    best_epoch, best_val_acc, history = fit(
-        classifier,
-        make_loader(train_x, train_y, TRAIN_BATCH_SIZE, shuffle=True),
-        make_loader(val_x, val_y, EVAL_BATCH_SIZE) if use_val else None,
-        epochs=args.epochs, lr=args.lr, weight_decay=args.weight_decay,
-    )
+    with Timer(device) as fit_timer, PeakMemory(device) as fit_memory:
+        best_epoch, best_val_acc, history = fit(
+            classifier,
+            make_loader(train_x, train_y, TRAIN_BATCH_SIZE, shuffle=True),
+            make_loader(val_x, val_y, EVAL_BATCH_SIZE) if use_val else None,
+            epochs=args.epochs, lr=args.lr, weight_decay=args.weight_decay,
+        )
+    samples_processed = len(train_y) * args.epochs
     test_loader = make_loader(test_x, test_y, EVAL_BATCH_SIZE)
     test_loss, _ = evaluate(classifier, nn.CrossEntropyLoss(), test_loader)
     y_pred = predict(classifier, test_loader)
@@ -128,17 +143,21 @@ if args.approach == "mlp":
         print(f"\nTrained {best_epoch} epochs on all of train (no validation)")
 elif use_val:
     # logistic regression with a fixed C (scikit-learn, on CPU)
-    model, best_C, best_val_acc, history = fit_logreg(
-        train_x.cpu().numpy(), train_y.cpu().numpy(),
-        val_x.cpu().numpy(), val_y.cpu().numpy(),
-        Cs=(args.C,), seed=args.seed,
-    )
+    with Timer(torch.device("cpu")) as fit_timer, PeakMemory(torch.device("cpu")) as fit_memory:
+        model, best_C, best_val_acc, history = fit_logreg(
+            train_x.cpu().numpy(), train_y.cpu().numpy(),
+            val_x.cpu().numpy(), val_y.cpu().numpy(),
+            Cs=(args.C,), seed=args.seed,
+        )
+    samples_processed = None
     y_pred = model.predict(test_x.cpu().numpy())
     selected = {"best_C": best_C}
     print(f"\nC: {best_C} (val acc: {best_val_acc:.4f})")
 else:
     # logistic regression on all of train, no validation
-    model = make_logreg(args.C, args.seed).fit(train_x.cpu().numpy(), train_y.cpu().numpy())
+    with Timer(torch.device("cpu")) as fit_timer, PeakMemory(torch.device("cpu")) as fit_memory:
+        model = make_logreg(args.C, args.seed).fit(train_x.cpu().numpy(), train_y.cpu().numpy())
+    samples_processed = None
     best_val_acc = None
     history = [{"C": args.C, "train_acc": float(model.score(train_x.cpu().numpy(), train_y.cpu().numpy()))}]
     y_pred = model.predict(test_x.cpu().numpy())
@@ -157,7 +176,53 @@ print("\nMost frequent mistakes (true -> predicted):")
 for c in errors["top_confusions"]:
     print(f"  {c['count']:3d}  {c['true']} -> {c['predicted']}")
 
-# save the run: config + metrics + history (per epoch or per C) + error analysis
+# efficiency: training time (embedding extraction included, if it was recorded) and memory; with
+# --benchmark, inference from raw text through the frozen encoder and the trained classifier
+kind = TOKENS if attention else MEANPOOL
+extraction = {
+    "train": read_extraction(cache_path(CACHE_DIR, args.dataset, args.checkpoint, "train", len(full_y), args.seed, kind)),
+    "test": read_extraction(cache_path(CACHE_DIR, args.dataset, args.checkpoint, "test", len(test_y), None, kind)),
+}
+training = training_summary(
+    fit_timer.seconds, samples_processed, fit_memory.result, args.gpu_hourly_rate,
+    extraction_seconds=extraction["train"]["seconds"] if extraction["train"] else None,
+)
+training["embedding_extraction"] = extraction
+extraction_text = "not recorded" if extraction["train"] is None else f"{extraction['train']['seconds']:.1f}s"
+print(f"\nTraining: {training['fit_seconds']:.1f}s (+ embedding extraction: {extraction_text})")
+
+inference = None
+if args.benchmark:
+    tokenizer, encoder = load_model(args.checkpoint, device)
+    texts = list(load_dataset(args.dataset)["test"]["text"])
+
+    def preprocess(batch_texts):
+        return tokenizer(batch_texts, padding=True, truncation=True, return_tensors="pt").to(device)
+
+    def forward(inputs):
+        tokens = encoder(**inputs).last_hidden_state  # [batch, seq_len, hidden]
+        if attention:
+            return classifier((tokens, inputs["attention_mask"].bool()))
+        vectors = mean_pool(tokens, inputs["attention_mask"])
+        if args.approach == "mlp":
+            return classifier(vectors)
+        return model.predict_proba(vectors.cpu().numpy())  # scikit-learn, on CPU
+
+    if args.approach == "mlp":
+        classifier.eval()
+        modules, extra_bytes = [encoder, classifier], 0
+    else:
+        logreg = model[-1]
+        modules, extra_bytes = [encoder], logreg.coef_.nbytes + logreg.intercept_.nbytes
+    free_memory(device)
+    inference = benchmark_inference(preprocess, forward, texts, device, labels=y_true)
+    inference["model_size"] = model_size(modules, extra_trainable_bytes=extra_bytes)
+    latency, throughput = inference["latency_batch_1"], inference["throughput"]
+    print(f"Inference: p50 {latency['p50_ms']:.1f} ms, p95 {latency['p95_ms']:.1f} ms (batch 1) | "
+          f"{throughput['samples_per_s']:.0f} messages/s (batch {throughput['batch_size']}) | "
+          f"accuracy check {inference['accuracy_check']:.4f}")
+
+# save the run: config + metrics + history (per epoch or per C) + error analysis + efficiency
 now = datetime.now()
 run = {
     "timestamp": now.isoformat(timespec="seconds"),
@@ -181,6 +246,12 @@ run = {
     "history": history,
     "f1_per_class": errors["f1_per_class"],
     "top_confusions": errors["top_confusions"],
+    "efficiency": {
+        "training": training,
+        "inference": inference,
+        "run_seconds": round(time.perf_counter() - run_start, 1),
+        "environment": environment_info(device),
+    },
 }
 RUNS_DIR.mkdir(exist_ok=True)
 run_path = RUNS_DIR / f"{now:%Y%m%d-%H%M%S}.json"

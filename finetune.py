@@ -11,6 +11,7 @@ uv run finetune.py --pooling vector --save checkpoints/mean.pt
 import argparse
 import json
 import random
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -19,6 +20,9 @@ import torch
 from datasets import load_dataset
 from transformers import AutoConfig, AutoModel, AutoTokenizer
 
+from banking77.benchmark import (
+    PeakMemory, Timer, benchmark_inference, environment_info, free_memory, model_size, training_summary,
+)
 from banking77.classifier import build_classifier, error_analysis, stratified_split
 from banking77.embeddings import get_device
 from banking77.finetune import EncoderClassifier, fit, make_text_loader, predict_logits
@@ -54,7 +58,12 @@ parser.add_argument("--head-lr", type=float, help="pooling and head learning rat
 parser.add_argument("--weight-decay", type=float, default=0.01, help="on weight matrices, encoder and head")
 parser.add_argument("--seed", type=int, default=1234)
 parser.add_argument("--save", type=Path, help="save the trained model (state dict and config) to this file")
+parser.add_argument("--benchmark", action="store_true",
+                    help="after the test evaluation, measure inference from raw text: latency at batch size 1, "
+                         "throughput at batch size 32, peak memory (final runs only: not with --val-fraction)")
+parser.add_argument("--gpu-hourly-rate", type=float, help="USD per hour of the machine, to estimate the training cost")
 args = parser.parse_args()
+run_start = time.perf_counter()
 head_config = HEAD_DEFAULTS[args.pooling]
 if args.head_lr is None:
     args.head_lr = head_config["head_lr"]
@@ -109,13 +118,18 @@ parameters = {
 print(f"Total parameters: {total / 1e6:.1f}M | Trainable: {total / 1e6:.1f}M (100%), of which head {head_params / 1e6:.2f}M")
 
 # train for --epochs; with validation, report the best epoch to choose settings; test is used only once, after
-best_epoch, best_val_acc, history = fit(
-    model,
-    make_text_loader(train_x, train_y.tolist(), tokenizer, TRAIN_BATCH_SIZE, device, shuffle=True, seed=args.seed),
-    make_text_loader(val_x, val_y.tolist(), tokenizer, EVAL_BATCH_SIZE, device) if use_val else None,
-    epochs=args.epochs, encoder_lr=args.lr, head_lr=args.head_lr, weight_decay=args.weight_decay,
-    warmup_fraction=WARMUP_FRACTION, max_grad_norm=MAX_GRAD_NORM,
-)
+with Timer(device) as fit_timer, PeakMemory(device) as fit_memory:
+    best_epoch, best_val_acc, history = fit(
+        model,
+        make_text_loader(train_x, train_y.tolist(), tokenizer, TRAIN_BATCH_SIZE, device, shuffle=True, seed=args.seed),
+        make_text_loader(val_x, val_y.tolist(), tokenizer, EVAL_BATCH_SIZE, device) if use_val else None,
+        epochs=args.epochs, encoder_lr=args.lr, head_lr=args.head_lr, weight_decay=args.weight_decay,
+        warmup_fraction=WARMUP_FRACTION, max_grad_norm=MAX_GRAD_NORM,
+    )
+# tokenization happens inside the loop: it is part of the training time (no embedding extraction)
+training = training_summary(fit_timer.seconds, len(train_y) * args.epochs, fit_memory.result, args.gpu_hourly_rate)
+print(f"Training: {training['fit_seconds']:.1f}s, {training['samples_per_s']:.1f} samples/s, "
+      f"peak memory {fit_memory.result['peak_gb']:.1f} GB")
 if use_val:
     # a tuning run: the test set is not touched
     print(f"\nBest epoch: {best_epoch} (val acc: {best_val_acc:.4f}); test not evaluated (tuning run)")
@@ -138,7 +152,26 @@ else:
     for c in errors["top_confusions"]:
         print(f"  {c['count']:3d}  {c['true']} -> {c['predicted']}")
 
-# save the run: config + metrics + history per epoch + error analysis
+# inference from raw text, on the trained model (final runs only: the accuracy check uses test)
+inference = None
+if args.benchmark and use_val:
+    print("\n--benchmark skipped: tuning run (--val-fraction > 0)")
+elif args.benchmark:
+    model.eval()
+    model.zero_grad(set_to_none=True)  # the gradients of the last step are not part of inference
+    free_memory(device)
+
+    def preprocess(batch_texts):
+        return tokenizer(batch_texts, padding=True, truncation=True, return_tensors="pt").to(device)
+
+    inference = benchmark_inference(preprocess, model, list(test["text"]), device, labels=y_true)
+    inference["model_size"] = model_size([model])
+    latency, throughput = inference["latency_batch_1"], inference["throughput"]
+    print(f"Inference: p50 {latency['p50_ms']:.1f} ms, p95 {latency['p95_ms']:.1f} ms (batch 1) | "
+          f"{throughput['samples_per_s']:.0f} messages/s (batch {throughput['batch_size']}) | "
+          f"accuracy check {inference['accuracy_check']:.4f}")
+
+# save the run: config + metrics + history per epoch + error analysis + efficiency
 now = datetime.now()
 run = {
     "timestamp": now.isoformat(timespec="seconds"),
@@ -167,6 +200,12 @@ run = {
     "history": history,
     "f1_per_class": errors["f1_per_class"] if errors else None,
     "top_confusions": errors["top_confusions"] if errors else None,
+    "efficiency": {
+        "training": training,
+        "inference": inference,
+        "run_seconds": round(time.perf_counter() - run_start, 1),
+        "environment": environment_info(device),
+    },
 }
 RUNS_DIR.mkdir(exist_ok=True)
 run_path = RUNS_DIR / f"finetune-{now:%Y%m%d-%H%M%S}.json"
