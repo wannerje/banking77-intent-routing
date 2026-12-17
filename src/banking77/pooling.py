@@ -15,6 +15,15 @@ from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
 
 
+def mean_pool(token_vectors, mask):
+    """Masked mean of the token vectors, ignoring padding.
+
+    token_vectors [batch, seq_len, hidden], mask [batch, seq_len] (1 or True = real token) -> [batch, hidden].
+    """
+    mask = mask.unsqueeze(-1).to(token_vectors.dtype)
+    return (token_vectors * mask).sum(dim=1) / mask.sum(dim=1)
+
+
 class AttentionPooling(nn.Module):
     def __init__(self, hidden_size, attention_size=128):
         super().__init__()

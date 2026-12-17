@@ -14,6 +14,8 @@ from datasets import load_dataset
 from transformers import AutoConfig, AutoModel, AutoTokenizer
 from tqdm import tqdm
 
+from banking77.pooling import mean_pool
+
 MEANPOOL, TOKENS = "meanpool", "tokens"  # kinds of embeddings, part of the cache key
 
 
@@ -84,9 +86,7 @@ def compute_embeddings(split, checkpoint, device, batch_size=16, kind=MEANPOOL):
                 continue
 
             # masked mean pooling: one vector per message, ignoring padding
-            mask = inputs["attention_mask"].unsqueeze(-1).float()
-            message_vectors = (token_vectors * mask).sum(dim=1) / mask.sum(dim=1)
-            vectors.append(message_vectors.cpu())
+            vectors.append(mean_pool(token_vectors, inputs["attention_mask"]).cpu())
     if kind == TOKENS:
         return {"tokens": torch.cat(vectors, dim=0), "lengths": torch.tensor(lengths)}
     return {"x": torch.cat(vectors, dim=0)}
