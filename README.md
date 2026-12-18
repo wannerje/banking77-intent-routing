@@ -4,11 +4,12 @@ Classify customer-support messages into the 77 intents of [Banking77](https://hu
 
 ## Status
 
-This frozen-encoder setup is the **baseline**. The next step is to fine-tune the encoder itself and compare against it.
+This frozen-encoder setup is the **baseline**. Fine-tuning the encoder itself is done (see [Results](#results)). The next step is to try other fine-tuning techniques.
 
 - [x] Baseline: frozen encoder + logistic regression / MLP (results below)
 - [x] Vector attention pooling on the frozen encoder (results below)
 - [x] Full fine-tuning of the encoder, same head (results below)
+- [x] Full fine-tuning with vector attention pooling (results below)
 - [ ] Other fine-tuning techniques
 
 ## Setup
@@ -27,27 +28,52 @@ uv run train.py --approach logreg     # logistic regression
 uv run train.py --pooling vector      # MLP on learnable vector attention pooling
 uv run train.py --help                # all options
 uv run finetune.py                    # fine-tune the encoder with the mean-pooling MLP head
+uv run finetune.py --pooling vector   # fine-tune the encoder with the vector attention MLP head
+uv run compare.py                     # table of all saved runs
 ```
 
 The first run computes the embeddings and caches them in `embeddings_cache/`; later runs take under a minute. Each run is saved in `runs/`.
 
+Every run also records its training time, peak memory and environment (hardware, library versions, git commit). Add `--benchmark` to measure inference from raw text (latency at batch size 1, throughput at batch size 32, peak memory, model size), and `--gpu-hourly-rate` to estimate the training cost. Timings are only comparable on the same hardware, and peak memory on Apple Silicon is approximate (sampled).
+
+Fine-tuning is much slower without an NVIDIA GPU: [INSTANCE.md](INSTANCE.md) shows how to run it on a rented one.
+
 ## Results
 
-All models use BERT-large and are trained on the full BANKING77 training set (10,003 samples) and evaluated on the official test set (3,080 samples).
+All models use BERT-large, are trained on the full BANKING77 training set (10,003 samples) and are evaluated once on the official test set (3,080 samples). All runs were done on one NVIDIA RTX 3090 (24 GB) rented on [Vast.ai](https://vast.ai) for $0.18 per hour.
 
-| Encoder | Pooling | Classifier | Trainable params | Accuracy | Macro-F1 |
-|---|---|---|---|---|---|
-| Frozen | Mean | LogReg | 0.08M | 89.3% | 89.3% |
-| Frozen | Mean | MLP | 1.13M | 89.7% | 89.7% |
-| Frozen | Vector attention | MLP | 1.61M | 92.5% | 92.5% |
-| Fine-tuned | Mean | MLP | 334.7M | **93.2%** | **93.2%** |
+| Encoder | Pooling | Classifier | Trainable params | Test accuracy | Test macro-F1 | Training time |
+|---|---|---|---|---|---|---|
+| Frozen | Mean | LogReg | 0.08M | 89.4% | 89.4% | 32 s |
+| Frozen | Mean | MLP | 1.13M | 89.6% | 89.6% | 46 s |
+| Frozen | Vector attention | MLP | 1.61M | 91.9% | 92.0% | 54 s |
+| Fine-tuned | Mean | MLP | 334.7M | 93.2% | 93.2% | 6.2 min |
+| Fine-tuned | Vector attention | MLP | 335.2M | **93.7%** | **93.7%** | 6.2 min |
+
+### Findings
+
+Fine-tuning the encoder beats every frozen model: with the same head, it adds 3.6 points with mean pooling and 1.8 points with vector attention. Vector attention alone already does a lot on the frozen encoder (+2.3 points) while training only 1.6M parameters instead of 335M, so it is a good trade-off when training resources are limited. At inference, though, all models cost about the same (about 11 ms per message), since each one still runs the full BERT-large. Once the encoder is fine-tuned, vector attention adds only 0.5 points, which is within noise.
+
+### Where it still fails
+
+The most frequent mistakes of the best model (fine-tuned, vector attention) are between intents that are close in meaning. Each intent has 40 test messages.
+
+| True intent | Predicted as | Messages |
+|---|---|---|
+| `balance_not_updated_after_bank_transfer` | `transfer_not_received_by_recipient` | 5 |
+| `balance_not_updated_after_bank_transfer` | `transfer_timing` | 4 |
+| `card_arrival` | `card_delivery_estimate` | 4 |
+| `get_disposable_virtual_card` | `getting_virtual_card` | 4 |
+| `card_payment_not_recognised` | `compromised_card` | 4 |
+
+`balance_not_updated_after_bank_transfer` is the hardest intent (F1 77.9%), as it was for every model.
 
 ### Experimental details
 
 - Single runs with seed 1234 using the defaults in `train.py` and `finetune.py`. Differences under about 1 point are noise.
-- Fine-tuning uses the same classification head as the frozen mean-pooling MLP.
-- Encoder learning rate (2e-5) selected from {2e-5, 3e-5, 5e-5} on a 10% validation split over 5 epochs. The three were within 0.5 points on validation. Head learning rate (2.3e-4) was tuned for the frozen encoder and reused unchanged.
-- Fine-tuning takes approximately 90 minutes on an Apple M4 (24 GB).
+- Each fine-tuned model uses the same classification head as the frozen model with the same pooling. The head settings were tuned for the frozen encoder and reused unchanged.
+- Encoder learning rate (2e-5) selected from {2e-5, 3e-5, 5e-5} on a 10% validation split over 5 epochs, separately for each pooling. Both chose 2e-5.
+- The frozen models and the mean-pooling fine-tune were also run on an Apple M4 (24 GB), with results within 0.6 points of these. Fine-tuning takes about 6 minutes on the RTX 3090 and about 90 minutes on the M4.
 
 ## References
 
