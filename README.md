@@ -4,13 +4,14 @@ Classify customer-support messages into the 77 intents of [Banking77](https://hu
 
 ## Status
 
-This frozen-encoder setup is the **baseline**. Fine-tuning the encoder itself is done (see [Results](#results)). The next step is to try other fine-tuning techniques.
+This frozen-encoder setup is the **baseline**. Fine-tuning the encoder itself is done (see [Results](#results)). The next step is to compare encoders with the same head: DeBERTa-v3-large (full fine-tuning) and Qwen3 models from 0.6B to 8B parameters (LoRA).
 
 - [x] Baseline: frozen encoder + logistic regression / MLP (results below)
 - [x] Vector attention pooling on the frozen encoder (results below)
 - [x] Full fine-tuning of the encoder, same head (results below)
 - [x] Full fine-tuning with vector attention pooling (results below)
-- [ ] Other fine-tuning techniques
+- [ ] Other encoders: DeBERTa-v3-large, fully fine-tuned
+- [ ] Larger models with LoRA: Qwen3 0.6B, 1.7B, 4B and 8B (Base)
 
 ## Setup
 
@@ -29,8 +30,14 @@ uv run train.py --pooling vector      # MLP on learnable vector attention poolin
 uv run train.py --help                # all options
 uv run finetune.py                    # fine-tune the encoder with the mean-pooling MLP head
 uv run finetune.py --pooling vector   # fine-tune the encoder with the vector attention MLP head
+uv run finetune.py --checkpoint microsoft/deberta-v3-large --lr 1e-5   # another encoder
+uv run finetune.py --checkpoint Qwen/Qwen3-8B-Base --dtype bfloat16 --lora-rank 16 --lr 2e-4 \
+  --gradient-checkpointing            # LoRA: the encoder is frozen, low-rank adapters are trained
 uv run compare.py                     # table of all saved runs
+RATE=0.40 bash encoders.sh            # all the encoders, learning rates chosen on validation (see INSTANCE.md)
 ```
+
+With `--lora-rank`, the encoder is loaded frozen and only small low-rank updates of its linear layers are trained, with the pooling and the head. `--dtype bfloat16` halves the memory of the encoder (needed for the 8B model on a 24 GB GPU); the pooling and the head stay in float32.
 
 The first run computes the embeddings and caches them in `embeddings_cache/`; later runs take under a minute. Each run is saved in `runs/`.
 
@@ -79,5 +86,8 @@ The most frequent mistakes of the best model (fine-tuned, vector attention) are 
 
 - Casanueva et al., 2020. *Efficient Intent Detection with Dual Sentence Encoders.* [arXiv:2003.04807](https://arxiv.org/abs/2003.04807) (the Banking77 dataset)
 - Devlin et al., 2019. *BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding.* [arXiv:1810.04805](https://arxiv.org/abs/1810.04805)
+- He et al., 2021. *DeBERTaV3: Improving DeBERTa using ELECTRA-Style Pre-Training with Gradient-Disentangled Embedding Sharing.* [arXiv:2111.09543](https://arxiv.org/abs/2111.09543)
+- Hu et al., 2021. *LoRA: Low-Rank Adaptation of Large Language Models.* [arXiv:2106.09685](https://arxiv.org/abs/2106.09685)
 - Lin et al., 2017. *A Structured Self-attentive Sentence Embedding.* [arXiv:1703.03130](https://arxiv.org/abs/1703.03130) (attention pooling with a Tanh scoring MLP)
+- Qwen Team, 2025. *Qwen3 Technical Report.* [arXiv:2505.09388](https://arxiv.org/abs/2505.09388)
 - Shen et al., 2018. *DiSAN: Directional Self-Attention Network for RNN/CNN-Free Language Understanding.* [arXiv:1709.04696](https://arxiv.org/abs/1709.04696) (multi-dimensional attention: one weight per feature)
