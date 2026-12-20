@@ -24,6 +24,10 @@ class EncoderClassifier(nn.Module):
     (tokens [batch, seq_len, hidden], mask [batch, seq_len] bool) and returning [batch, hidden],
     such as AttentionPooling. Takes a batch of tokenizer outputs (input_ids, attention_mask, ...
     each [batch, seq_len]) and returns logits [batch, num_classes].
+
+    An encoder loaded in a 16-bit dtype (bfloat16, for large models) runs under autocast in that
+    dtype, so float32 LoRA weights are cast on the fly; its token vectors are cast back to float32,
+    and the pooling and head always run in float32. A float32 encoder runs without autocast.
     """
 
     def __init__(self, encoder, head, pooling=None):
@@ -31,9 +35,14 @@ class EncoderClassifier(nn.Module):
         self.encoder = encoder
         self.pooling = pooling
         self.head = head
+        dtype = next(encoder.parameters()).dtype
+        self.autocast_dtype = None if dtype == torch.float32 else dtype
 
     def forward(self, inputs):
-        token_vectors = self.encoder(**inputs).last_hidden_state  # [batch, seq_len, hidden]
+        with torch.autocast(inputs["input_ids"].device.type, dtype=self.autocast_dtype,
+                            enabled=self.autocast_dtype is not None):
+            token_vectors = self.encoder(**inputs).last_hidden_state  # [batch, seq_len, hidden]
+        token_vectors = token_vectors.float()  # no-op for a float32 encoder
         mask = inputs["attention_mask"]
         if self.pooling is None:
             message_vectors = mean_pool(token_vectors, mask)
@@ -63,6 +72,7 @@ def make_text_loader(texts, labels, tokenizer, batch_size, device, shuffle=False
 def make_optimizer(model, encoder_lr, head_lr, weight_decay):
     """AdamW with one learning rate for the encoder and one for the rest (pooling and head).
 
+    Only parameters with requires_grad are optimized: with LoRA, encoder_lr is the adapters'.
     Weight decay applies to weight matrices only, not to biases and LayerNorm (the usual BERT setup).
     """
     encoder_params = list(model.encoder.parameters())
@@ -123,6 +133,7 @@ def fit(model, loader, val_loader, epochs, encoder_lr, head_lr, weight_decay=0.0
     measures validation accuracy after each epoch to choose settings (never on test) and returns
     (best_epoch, best_val_acc, history); the best epoch's weights are not kept (a copy of the
     encoder would cost 1.3 GB). Without validation it returns (epochs, None, history).
+    Trains whatever has requires_grad: the whole encoder, or only its LoRA adapters.
     history has one dict per epoch. Prints progress every `log_every` steps.
     """
     device = next(model.parameters()).device

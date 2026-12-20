@@ -1,11 +1,14 @@
 """
-Fine-tune the encoder together with the pooling and the head, then evaluate on test. 
-Same seed, data and head as the frozen baseline in train.py; 
-the only change is that the encoder's weights are trained too. 
-Uses more memory and is much slower than train.py, so a GPU is recommended
+Fine-tune the encoder together with the pooling and the head, then evaluate on test.
+Same seed, data and head as the frozen baseline in train.py;
+the only change is that the encoder's weights are trained too: all of them, or with
+--lora-rank only low-rank adapters on its linear layers (the rest stays frozen).
+Uses more memory and is much slower than train.py, so a GPU is recommended.
 
-# train (encoder, vector attention pooling, head) and save model.
-uv run finetune.py --pooling vector --save checkpoints/mean.pt
+    uv run finetune.py --pooling vector --save checkpoints/vector.pt
+    uv run finetune.py --checkpoint microsoft/deberta-v3-large --lr 1e-5
+    uv run finetune.py --checkpoint Qwen/Qwen3-8B-Base --dtype bfloat16 --lora-rank 16 --lr 2e-4 \\
+        --gradient-checkpointing
 """
 
 import argparse
@@ -26,6 +29,7 @@ from banking77.benchmark import (
 from banking77.classifier import build_classifier, error_analysis, stratified_split
 from banking77.embeddings import get_device
 from banking77.finetune import EncoderClassifier, fit, make_text_loader, predict_logits
+from banking77.lora import add_lora
 from banking77.pooling import AttentionPooling
 
 # config: what you change often is on the command line, the rest is here
@@ -40,12 +44,18 @@ HEAD_DEFAULTS = {
     "mean": {"hidden_size": 1024, "dropout": 0.58, "head_lr": 2.3e-4},
     "vector": {"hidden_size": 512, "dropout": 0.57, "head_lr": 2.8e-4, "attention_size": 512},
 }
+# LoRA: the linear layers adapted (Qwen3 / Llama names: attention and MLP projections, all of them,
+# as in QLoRA) and the dropout on their input. Not tuned.
+LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+LORA_DROPOUT = 0.05
+DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16}
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--pooling", choices=["mean", "vector"], default="mean",
                     help="tokens -> message vector: masked mean, or vector attention trained with the rest")
 parser.add_argument("--dataset", default="PolyAI/banking77", help="HF dataset with train/test splits and text/label columns")
-parser.add_argument("--checkpoint", default="google-bert/bert-large-cased", help="HF encoder")
+parser.add_argument("--checkpoint", default="google-bert/bert-large-cased",
+                    help="HF encoder or decoder (e.g. microsoft/deberta-v3-large, Qwen/Qwen3-8B-Base)")
 parser.add_argument("--num-train", type=int, default=None, help="use only N training examples (default: all)")
 parser.add_argument("--val-fraction", type=float, default=0.0,
                     help="share of train held out (stratified, same split as train.py) to choose settings: "
@@ -53,10 +63,21 @@ parser.add_argument("--val-fraction", type=float, default=0.0,
                          "exactly --epochs, then evaluate on test")
 parser.add_argument("--epochs", type=int, default=5,
                     help="chosen on a 10%% validation split of train (2e-5, 3e-5, 5e-5 tried)")
-parser.add_argument("--lr", type=float, default=2e-5, help="encoder learning rate (peak), chosen on validation")
+parser.add_argument("--lr", type=float, default=2e-5,
+                    help="encoder learning rate (peak), chosen on validation; with LoRA, the adapters' "
+                         "(usually much higher, ~1e-4 to 5e-4)")
 parser.add_argument("--head-lr", type=float, help="pooling and head learning rate (peak); default: the frozen baseline's")
 parser.add_argument("--weight-decay", type=float, default=0.01, help="on weight matrices, encoder and head")
 parser.add_argument("--seed", type=int, default=1234)
+parser.add_argument("--lora-rank", type=int, default=0,
+                    help="0 (default) = full fine-tuning; r > 0 = freeze the encoder and train rank-r LoRA "
+                         f"adapters on its {', '.join(LORA_TARGETS)} layers")
+parser.add_argument("--lora-alpha", type=float, help="LoRA scaling numerator (update x alpha/rank); default: 2 x rank")
+parser.add_argument("--dtype", choices=list(DTYPES), default="float32",
+                    help="encoder weights; bfloat16 halves the memory (needed for 8B models), pooling and head "
+                         "stay float32")
+parser.add_argument("--gradient-checkpointing", action="store_true",
+                    help="recompute the encoder's activations in the backward pass: less memory, ~30%% slower")
 parser.add_argument("--save", type=Path, help="save the trained model (state dict and config) to this file")
 parser.add_argument("--benchmark", action="store_true",
                     help="after the test evaluation, measure inference from raw text: latency at batch size 1, "
@@ -67,6 +88,11 @@ run_start = time.perf_counter()
 head_config = HEAD_DEFAULTS[args.pooling]
 if args.head_lr is None:
     args.head_lr = head_config["head_lr"]
+if args.lora_rank and args.lora_alpha is None:
+    args.lora_alpha = 2.0 * args.lora_rank
+if args.dtype != "float32" and not args.lora_rank:
+    parser.error("--dtype bfloat16 needs --lora-rank: full fine-tuning would update 16-bit weights directly, "
+                 "and AdamW's small updates get lost in rounding")
 use_val = args.val_fraction > 0
 
 # make experiment reproducible
@@ -100,22 +126,33 @@ hidden_size = AutoConfig.from_pretrained(args.checkpoint).hidden_size
 head = build_classifier(hidden_size, num_classes, hidden_size=head_config["hidden_size"],
                         dropout=head_config["dropout"])
 pooling = AttentionPooling(hidden_size, head_config["attention_size"]) if args.pooling == "vector" else None
-print(f"Loading {args.checkpoint} ...")
+print(f"Loading {args.checkpoint} ({args.dtype}) ...")
 tokenizer = AutoTokenizer.from_pretrained(args.checkpoint)
-model = EncoderClassifier(AutoModel.from_pretrained(args.checkpoint), head, pooling).to(device)
+encoder = AutoModel.from_pretrained(args.checkpoint, dtype=DTYPES[args.dtype])
+if hasattr(encoder.config, "use_cache"):
+    encoder.config.use_cache = False  # decoders: no key/value cache, it only serves text generation
+if args.lora_rank:
+    n_wrapped = add_lora(encoder, LORA_TARGETS, args.lora_rank, args.lora_alpha, LORA_DROPOUT)
+    print(f"LoRA: rank {args.lora_rank}, alpha {args.lora_alpha:g}, on {n_wrapped} linear layers; rest of the encoder frozen")
+if args.gradient_checkpointing:
+    encoder.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+model = EncoderClassifier(encoder, head, pooling).to(device)
 
-# model size: everything is trained; "head" counts the pooling network too
+# model size; "head" counts the pooling network too
 total = sum(p.numel() for p in model.parameters())
+trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
 head_params = total - sum(p.numel() for p in model.encoder.parameters())
 parameters = {
     "total_params": total,
-    "trainable_params": total,
+    "trainable_params": trainable,
     "head_params": head_params,
+    "lora_params": trainable - head_params if args.lora_rank else 0,
     "total_params_m": round(total / 1e6, 2),
-    "trainable_params_m": round(total / 1e6, 2),
-    "trainable_pct": 100.0,
+    "trainable_params_m": round(trainable / 1e6, 2),
+    "trainable_pct": round(100 * trainable / total, 3),
 }
-print(f"Total parameters: {total / 1e6:.1f}M | Trainable: {total / 1e6:.1f}M (100%), of which head {head_params / 1e6:.2f}M")
+print(f"Total parameters: {total / 1e6:.1f}M | Trainable: {trainable / 1e6:.2f}M "
+      f"({parameters['trainable_pct']:.2f}%), of which head {head_params / 1e6:.2f}M")
 
 # train for --epochs; with validation, report the best epoch to choose settings; test is used only once, after
 with Timer(device) as fit_timer, PeakMemory(device) as fit_memory:
@@ -183,6 +220,7 @@ run = {
         "train_batch_size": TRAIN_BATCH_SIZE,
         "warmup_fraction": WARMUP_FRACTION,
         "max_grad_norm": MAX_GRAD_NORM,
+        **({"lora_targets": list(LORA_TARGETS), "lora_dropout": LORA_DROPOUT} if args.lora_rank else {}),
         "device": str(device),
     },
     "metrics": {
@@ -214,5 +252,8 @@ print(f"Saved run: {run_path}")
 
 if args.save:
     args.save.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"state_dict": model.state_dict(), "config": run["config"], "label_names": label_names}, args.save)
+    # with LoRA, only the trained weights (adapters, pooling, head): the frozen encoder is --checkpoint
+    state = model.state_dict() if not args.lora_rank else {
+        name: p.detach() for name, p in model.named_parameters() if p.requires_grad}
+    torch.save({"state_dict": state, "config": run["config"], "label_names": label_names}, args.save)
     print(f"Saved model: {args.save}")
