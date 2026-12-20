@@ -32,9 +32,13 @@ def get(data, *keys):
 
 
 def model_name(config):
+    """e.g. 'bert-large-cased fine-tuned, mean pooling' or 'Qwen3-8B-Base LoRA r16, mean pooling'."""
+    encoder = (config.get("checkpoint") or "").split("/")[-1]
+    pooling = f"{config.get('pooling', 'mean')} pooling"
     if config.get("approach") == "finetune":
-        return f"fine-tuned, {config.get('pooling', 'mean')} pooling"
-    return f"frozen, {config.get('pooling', 'mean')} pooling, {config.get('approach')}"
+        how = f"LoRA r{config['lora_rank']}" if config.get("lora_rank") else "fine-tuned"
+        return f"{encoder} {how}, {pooling}"
+    return f"{encoder} frozen, {pooling}, {config.get('approach')}"
 
 
 rows = []
@@ -51,6 +55,8 @@ for path in sorted(args.runs.glob("*.json")):
         "run": path.stem,
         "model": model_name(run["config"]),
         "kind": "final" if is_final else "tuning",
+        "lr": run["config"].get("lr"),
+        "seed": run["config"].get("seed"),
         "gpu": get(efficiency, "environment", "gpu") or run["config"].get("device"),
         "test_acc": get(run, "metrics", "test_acc"),
         "test_macro_f1": get(run, "metrics", "test_macro_f1"),
@@ -77,6 +83,8 @@ def fmt(column, value):
         return ""
     if column in PERCENT_COLUMNS:
         return f"{100 * value:.1f}%"
+    if column == "lr":
+        return f"{value:g}"  # e.g. 2e-05
     if isinstance(value, float):
         return f"{value:,.4f}" if column.endswith("_usd") else f"{value:,.2f}"
     return str(value)
