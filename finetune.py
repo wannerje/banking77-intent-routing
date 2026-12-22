@@ -42,6 +42,7 @@ RUNS_DIR = Path("runs")
 # their learning rate, used for the pooling and the head
 HEAD_DEFAULTS = {
     "mean": {"hidden_size": 1024, "dropout": 0.58, "head_lr": 2.3e-4},
+    "last": {"hidden_size": 1024, "dropout": 0.58, "head_lr": 2.3e-4},  # mean's head, reused (not tuned)
     "vector": {"hidden_size": 512, "dropout": 0.57, "head_lr": 2.8e-4, "attention_size": 512},
 }
 # LoRA: the linear layers adapted (Qwen3 / Llama names: attention and MLP projections, all of them,
@@ -51,8 +52,9 @@ LORA_DROPOUT = 0.05
 DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16}
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument("--pooling", choices=["mean", "vector"], default="mean",
-                    help="tokens -> message vector: masked mean, or vector attention trained with the rest")
+parser.add_argument("--pooling", choices=["mean", "last", "vector"], default="mean",
+                    help="tokens -> message vector: masked mean, last real token (for decoders), "
+                         "or vector attention trained with the rest")
 parser.add_argument("--dataset", default="PolyAI/banking77", help="HF dataset with train/test splits and text/label columns")
 parser.add_argument("--checkpoint", default="google-bert/bert-large-cased",
                     help="HF encoder or decoder (e.g. microsoft/deberta-v3-large, Qwen/Qwen3-8B-Base)")
@@ -125,7 +127,7 @@ print(f"Train: {len(train_y)} | Validation: {n_val} | Test: {len(test)}")
 hidden_size = AutoConfig.from_pretrained(args.checkpoint).hidden_size
 head = build_classifier(hidden_size, num_classes, hidden_size=head_config["hidden_size"],
                         dropout=head_config["dropout"])
-pooling = AttentionPooling(hidden_size, head_config["attention_size"]) if args.pooling == "vector" else None
+pooling = AttentionPooling(hidden_size, head_config["attention_size"]) if args.pooling == "vector" else args.pooling
 print(f"Loading {args.checkpoint} ({args.dtype}) ...")
 tokenizer = AutoTokenizer.from_pretrained(args.checkpoint)
 encoder = AutoModel.from_pretrained(args.checkpoint, dtype=DTYPES[args.dtype])

@@ -24,6 +24,17 @@ def mean_pool(token_vectors, mask):
     return (token_vectors * mask).sum(dim=1) / mask.sum(dim=1)
 
 
+def last_token_pool(token_vectors, mask):
+    """Vector of the last real token of each message, for decoders (each token only sees the ones before it,
+    so the last one has seen the whole message). Works with padding on either side.
+
+    token_vectors [batch, seq_len, hidden], mask [batch, seq_len] (1 or True = real token) -> [batch, hidden].
+    """
+    positions = torch.arange(mask.shape[1], device=mask.device)
+    last = (positions * mask.long()).argmax(dim=1)  # [batch]: index of the last real token
+    return token_vectors[torch.arange(len(last), device=last.device), last]
+
+
 class AttentionPooling(nn.Module):
     def __init__(self, hidden_size, attention_size=128):
         super().__init__()

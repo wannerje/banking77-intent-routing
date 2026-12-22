@@ -14,13 +14,14 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 from transformers import get_linear_schedule_with_warmup
 
-from banking77.pooling import mean_pool
+from banking77.pooling import last_token_pool, mean_pool
 
 
 class EncoderClassifier(nn.Module):
     """Encoder -> pooling -> head.
 
-    pooling is None for masked mean pooling (no parameters), or a module taking
+    pooling is "mean" for masked mean pooling, "last" for the last real token (both without parameters),
+    or a module taking
     (tokens [batch, seq_len, hidden], mask [batch, seq_len] bool) and returning [batch, hidden],
     such as AttentionPooling. Takes a batch of tokenizer outputs (input_ids, attention_mask, ...
     each [batch, seq_len]) and returns logits [batch, num_classes].
@@ -30,7 +31,7 @@ class EncoderClassifier(nn.Module):
     and the pooling and head always run in float32. A float32 encoder runs without autocast.
     """
 
-    def __init__(self, encoder, head, pooling=None):
+    def __init__(self, encoder, head, pooling="mean"):
         super().__init__()
         self.encoder = encoder
         self.pooling = pooling
@@ -44,8 +45,10 @@ class EncoderClassifier(nn.Module):
             token_vectors = self.encoder(**inputs).last_hidden_state  # [batch, seq_len, hidden]
         token_vectors = token_vectors.float()  # no-op for a float32 encoder
         mask = inputs["attention_mask"]
-        if self.pooling is None:
+        if self.pooling == "mean":
             message_vectors = mean_pool(token_vectors, mask)
+        elif self.pooling == "last":
+            message_vectors = last_token_pool(token_vectors, mask)
         else:
             message_vectors = self.pooling(token_vectors, mask.bool())
         return self.head(message_vectors)
